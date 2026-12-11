@@ -38,6 +38,36 @@ describe('Env', () => {
     expect(env.toCamelCase()).toEqual({ port: '3000' });
   });
 
+  it('treats inherited names as missing, including when narrowing the source', () => {
+    const source = Object.create({
+      get PORT() {
+        throw new Error('inherited value was read');
+      },
+    });
+    const env = Env.fromZod({ PORT: z.number().default(3000) }, source);
+    for (const view of [env, env.pick('PORT'), env.omit()]) {
+      expect(view.data.PORT).toBe(3000);
+      expect(view.meta.PORT.raw).toBeUndefined();
+    }
+    expect(env.pick('PORT').source).toStrictEqual({ PORT: undefined });
+  });
+
+  it('accepts own values for Object.prototype names and ignores inherited ones', () => {
+    const env = Env.fromNames(['constructor', 'toString', 'hasOwnProperty'], {
+      hasOwnProperty: 'own',
+    });
+    expect(env.data.constructor).toBeUndefined();
+    expect(env.meta.toString.raw).toBeUndefined();
+    expect(env.pick('hasOwnProperty').data.hasOwnProperty).toBe('own');
+
+    const transformed = Env.fromZod(
+      z.object({ constructor: z.string() }).transform(() => ({ OTHER: 'value' })),
+      { constructor: 'original' },
+    );
+    expect(transformed.meta.constructor.val).toBeUndefined();
+    expect(Reflect.get(transformed.data, 'constructor')).toBeUndefined();
+  });
+
   it.each([undefined, '128'])(
     'parses bigint data with an optional source value of %s',
     (optional) => {
@@ -471,6 +501,100 @@ describe('Env', () => {
     expect(missing.data.ALSO_OPTIONAL).toBeUndefined();
     expect(missing.meta.OPTIONAL.raw).toBeUndefined();
     expect(missing.meta.ALSO_OPTIONAL.raw).toBeUndefined();
+  });
+
+  it('coerces through prefault and nonoptional without skipping validation', () => {
+    const shape = {
+      PORT: z.number().positive().prefault(3000),
+      FLAG: z.boolean().optional().nonoptional(),
+    };
+    const env = Env.fromZod(shape, { PORT: '8080', FLAG: 'off' });
+    expect(env.data).toEqual({ PORT: 8080, FLAG: false });
+    expect(env.pick('FLAG').data.FLAG).toBe(false);
+    expect(Env.fromZod(shape, { FLAG: 'yes' }).data.PORT).toBe(3000);
+    expect(() => Env.fromZod(shape, { PORT: '-1', FLAG: 'yes' })).toThrow(ZodError);
+    expect(() => Env.fromZod(shape, {})).toThrow(ZodError);
+  });
+
+  it('resolves the declared shape through object preprocessors and transforms', () => {
+    const schema = z
+      .preprocess(
+        (input) => ({ ...(input as object), NAME: 'updated' }),
+        z.object({ PORT: z.number(), NAME: z.string() }).prefault({ PORT: 1, NAME: 'default' }),
+      )
+      .transform(({ PORT, NAME }) => ({ PORT, LABEL: NAME }));
+    const env = Env.fromZod(schema, { PORT: '8080', NAME: 'original' });
+    expectTypeOf(env.keys.PORT).toEqualTypeOf<'PORT'>();
+    expectTypeOf(env.pick('PORT').data.PORT).toEqualTypeOf<number>();
+    expect(env.data.LABEL).toBe('updated');
+    expect(env.meta.NAME.raw).toBe('original');
+    expect(env.pick('PORT').data.PORT).toBe(8080);
+  });
+
+  it('preserves JSON-looking text in string schemas and field preprocessors', () => {
+    const source = {
+      LITERAL: '[]',
+      ENUM: '{}',
+      WRAPPED: ' [1] ',
+      UNION: '[2]',
+      MIXED: '[]',
+      BOTH: '{}',
+      PREPROCESSED: '{"a":1}',
+    };
+    const env = Env.fromZod(
+      {
+        LITERAL: z.literal('[]'),
+        ENUM: z.enum(['{}', 'other']),
+        WRAPPED: z.string().prefault('fallback'),
+        UNION: z.union([z.string(), z.number()]),
+        MIXED: z.union([z.literal('[]'), z.object({ A: z.number() })]),
+        BOTH: z.intersection(z.string(), z.unknown()),
+        PREPROCESSED: z.preprocess((value) => value, z.string()),
+      },
+      source,
+    );
+    expect(env.data).toEqual(source);
+  });
+
+  it('checks recursive alternatives without looping or running transforms twice', () => {
+    let calls = 0;
+    const nested: z.ZodType<unknown> = z.lazy(() =>
+      z.union([z.object({ NEXT: nested }), z.array(z.number())]),
+    );
+    const env = Env.fromZod(
+      {
+        TREE: nested.transform((value) => {
+          calls++;
+          return value;
+        }),
+      },
+      { TREE: '{"NEXT":[1]}' },
+    );
+    expect(env.data.TREE).toEqual({ NEXT: [1] });
+    expect(calls).toBe(1);
+  });
+
+  it('still parses structured JSON in unknown fields and composite schemas', () => {
+    const env = Env.fromZod(
+      {
+        UNKNOWN: z.unknown(),
+        UNION: z.union([z.array(z.number()), z.object({ A: z.number() })]),
+        BOTH: z.intersection(z.object({ A: z.number() }), z.object({ B: z.number() })),
+        JSON: z.json(),
+      },
+      {
+        UNKNOWN: '[1]',
+        UNION: '[2]',
+        BOTH: '{"A":1,"B":2}',
+        JSON: '{"nested":[3]}',
+      },
+    );
+    expect(env.data).toEqual({
+      UNKNOWN: [1],
+      UNION: [2],
+      BOTH: { A: 1, B: 2 },
+      JSON: { nested: [3] },
+    });
   });
 
   it('applies JSON parsing fallback for non-object schemas when possible', () => {

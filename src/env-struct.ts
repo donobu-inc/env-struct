@@ -29,7 +29,7 @@
  * ```
  */
 import { z } from 'zod/v4';
-import type { ZodObject, ZodRawShape, ZodType } from 'zod/v4';
+import type { ZodObject, ZodRawShape } from 'zod/v4';
 import type { snakeToCamel } from './utils.js';
 import { camelize } from './camelize.js';
 
@@ -183,12 +183,12 @@ class EnvImpl<S extends ZodRawShape, Parsed extends Record<string, unknown> = De
     for (const key of declaredKeys) {
       metaByKey[key] = Object.freeze({
         name: key,
-        val: parsedRecord[key as string] as ParsedValue<Parsed, typeof key>,
+        val: ownValue(parsedRecord, key) as ParsedValue<Parsed, typeof key>,
         raw: rawByKey[key],
       });
       Object.defineProperty(dataAccessor, key, {
         enumerable: true,
-        get: () => parsedRecord[key as string] as ParsedValue<Parsed, typeof key>,
+        get: () => ownValue(parsedRecord, key) as ParsedValue<Parsed, typeof key>,
       });
     }
 
@@ -202,7 +202,7 @@ class EnvImpl<S extends ZodRawShape, Parsed extends Record<string, unknown> = De
       }
       Object.defineProperty(dataAccessor, key, {
         enumerable: true,
-        get: () => parsedRecord[key],
+        get: () => ownValue(parsedRecord, key),
       });
     }
 
@@ -237,7 +237,7 @@ class EnvImpl<S extends ZodRawShape, Parsed extends Record<string, unknown> = De
         throw new Error(`Env.pick(): attempted to pick undeclared key "${key}"`);
       }
       pickedShape[key] = this.schema.shape[key];
-      pickedSource[key] = this.source[key];
+      pickedSource[key] = ownValue(this.source, key);
     }
 
     return EnvImpl.fromRawShape(pickedShape, pickedSource);
@@ -409,17 +409,21 @@ export type Env<
 
 /* ---------------- Internal, opinionated parsing ---------------- */
 
+function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
+
 function buildValues<S extends ZodRawShape, Parsed extends Record<string, unknown>>(
   schema: ZodObject<S>,
   parser: ZodRecordSchema,
   source: EnvSource,
 ) {
-  const shape = schema.shape as unknown as Record<string, ZodType | undefined>;
+  const shape = schema.shape;
   const rawByKey: Record<string, string | undefined> = {};
   const candidate: Record<string, unknown> = {};
 
   for (const key of Object.keys(shape)) {
-    const raw = source[key];
+    const raw = ownValue(source, key);
     rawByKey[key] = raw;
     const fieldSchema = shape[key];
     candidate[key] = coerceValue(fieldSchema, raw);
@@ -430,22 +434,22 @@ function buildValues<S extends ZodRawShape, Parsed extends Record<string, unknow
   return { parsed, rawByKey };
 }
 
-function coerceValue(schema: ZodType | undefined, raw: string | undefined): unknown {
+function coerceValue(schema: z.core.$ZodType, raw: string | undefined): unknown {
   if (raw == null) {
     return undefined;
   }
 
   const normalized = raw.trim();
   const baseSchema = unwrapType(schema);
-  const typeName = getTypeTag(baseSchema?._def);
+  const typeName = baseSchema._zod.def.type;
 
   // Object-like schemas: require valid JSON.
-  if (typeName && isObjectLike(typeName)) {
+  if (jsonContainer(typeName)) {
     return mustJsonParse(raw);
   }
 
   // Numbers.
-  if (typeName === 'ZodNumber' || typeName === 'number') {
+  if (typeName === 'number') {
     if (normalized === '') {
       return raw;
     }
@@ -455,7 +459,7 @@ function coerceValue(schema: ZodType | undefined, raw: string | undefined): unkn
   }
 
   // Booleans: true/false/1/0/on/off/yes/no (case-insensitive).
-  if (typeName === 'ZodBoolean' || typeName === 'boolean') {
+  if (typeName === 'boolean') {
     const v = normalized.toLowerCase();
 
     if (v === 'true' || v === '1' || v === 'on' || v === 'yes') {
@@ -467,108 +471,63 @@ function coerceValue(schema: ZodType | undefined, raw: string | undefined): unkn
     }
   }
 
-  // Strings: preserve raw value.
-  if (typeName === 'ZodString' || typeName === 'string') {
-    return raw;
+  // Leave string literals, enums and preprocessors untouched. Only decode
+  // structured JSON when the input schema has a branch that can consume it.
+  const prefix = normalized[0];
+  if ((prefix === '{' || prefix === '[') && acceptsJson(baseSchema, prefix)) {
+    return mustJsonParse(raw);
   }
-
-  // Fallback: attempt JSON first; if parse fails, keep original string.
-  try {
-    const trimmed = normalized;
-    if (trimmed !== '' && (trimmed.startsWith('{') || trimmed.startsWith('['))) {
-      return JSON.parse(trimmed);
-    }
-  } catch {
-    return raw;
-  }
-
   return raw;
 }
 
-function unwrapType(schema: ZodType | undefined): ZodType | undefined {
-  let current: ZodType | undefined = schema;
-  const seen = new Set<ZodType>();
-
-  while (current && !seen.has(current)) {
-    seen.add(current);
-    const def = current._def as unknown as {
-      typeName?: string;
-      type?: string;
-      innerType?: ZodType;
-      schema?: ZodType;
-      out?: ZodType;
-    } | null;
-    const typeName = getTypeTag(def);
-
-    if (
-      typeName === 'ZodOptional' ||
-      typeName === 'optional' ||
-      typeName === 'ZodNullable' ||
-      typeName === 'nullable' ||
-      typeName === 'ZodDefault' ||
-      typeName === 'default' ||
-      typeName === 'ZodCatch' ||
-      typeName === 'catch' ||
-      typeName === 'ZodReadonly' ||
-      typeName === 'readonly'
-    ) {
-      current = def?.innerType;
-      continue;
-    }
-
-    if (
-      typeName === 'ZodEffects' ||
-      typeName === 'effects' ||
-      typeName === 'transform' ||
-      typeName === 'ZodBranded' ||
-      typeName === 'branded'
-    ) {
-      const next = def?.schema;
-      if (next) {
-        current = next;
-        continue;
-      }
+function unwrapType(schema: z.core.$ZodType, mode: 'field' | 'object' = 'field'): z.core.$ZodType {
+  const seen = new Set<z.core.$ZodType>();
+  while (!seen.has(schema)) {
+    seen.add(schema);
+    const def = (schema as z.core.$ZodTypes)._zod.def;
+    if ('innerType' in def) {
+      schema = def.innerType;
+    } else if (def.type === 'pipe') {
+      // A preprocess pipe starts with a transform. Its output describes the
+      // declared object shape, but a field preprocessor must receive raw input.
+      schema = mode === 'object' && def.in._zod.def.type === 'transform' ? def.out : def.in;
+    } else {
       break;
     }
+  }
+  return schema;
+}
 
-    if (typeName === 'ZodPipeline' || typeName === 'pipeline' || typeName === 'pipe') {
-      const next = (def as { in?: ZodType | undefined })?.in ?? def?.out;
-      if (next) {
-        current = next;
-        continue;
-      }
-      break;
+function jsonContainer(type: string) {
+  if (type === 'object' || type === 'record' || type === 'map') return '{';
+  if (type === 'array' || type === 'tuple' || type === 'set') return '[';
+}
+
+function acceptsJson(
+  schema: z.core.$ZodType,
+  prefix: '{' | '[',
+  ancestors = new Set<z.core.$ZodType>(),
+): boolean {
+  const base = unwrapType(schema);
+  const def = (base as z.core.$ZodTypes)._zod.def;
+  switch (def.type) {
+    case 'any':
+    case 'unknown':
+      return true;
+    case 'union':
+      return def.options.some((option) => acceptsJson(option, prefix, ancestors));
+    case 'intersection':
+      return acceptsJson(def.left, prefix, ancestors) && acceptsJson(def.right, prefix, ancestors);
+    case 'lazy': {
+      if (ancestors.has(base)) return false;
+      ancestors.add(base);
+      const accepts = acceptsJson((base as z.core.$ZodLazy)._zod.innerType, prefix, ancestors);
+      ancestors.delete(base);
+      return accepts;
     }
-
-    break;
+    default:
+      return jsonContainer(def.type) === prefix;
   }
-
-  return current;
-}
-
-function getTypeTag(def: { typeName?: string; type?: string } | null | undefined) {
-  if (!def) {
-    return undefined;
-  }
-
-  return (def.typeName as string | undefined) ?? (def.type as string | undefined);
-}
-
-function isObjectLike(typeName: string): boolean {
-  return (
-    typeName === 'ZodObject' ||
-    typeName === 'object' ||
-    typeName === 'ZodArray' ||
-    typeName === 'array' ||
-    typeName === 'ZodRecord' ||
-    typeName === 'record' ||
-    typeName === 'ZodMap' ||
-    typeName === 'map' ||
-    typeName === 'ZodTuple' ||
-    typeName === 'tuple' ||
-    typeName === 'ZodSet' ||
-    typeName === 'set'
-  );
 }
 
 function mustJsonParse(s: string): unknown {
@@ -594,35 +553,19 @@ function buildSchemaFromNames<const Names extends readonly string[]>(
   return z.object(shape);
 }
 
-type InferSchemaShape<TSchema extends ZodTypeAny> =
+// Follow the same wrapper and pipeline branches as unwrapType in object mode.
+type InferSchemaShape<TSchema> =
   TSchema extends z.ZodObject<infer Shape>
     ? Shape
     : TSchema extends { _def: { innerType: infer Inner } }
-      ? Inner extends ZodTypeAny
-        ? InferSchemaShape<Inner>
-        : never
-      : TSchema extends { _def: { schema: infer Inner } }
-        ? Inner extends ZodTypeAny
-          ? InferSchemaShape<Inner>
-          : never
-        : TSchema extends { _def: { in: infer Inner } }
-          ? Inner extends ZodTypeAny
-            ? InferSchemaShape<Inner>
-            : never
-          : TSchema extends { _def: { out: infer Inner } }
-            ? Inner extends ZodTypeAny
-              ? InferSchemaShape<Inner>
-              : never
-            : never;
+      ? InferSchemaShape<Inner>
+      : TSchema extends z.ZodPipe<infer Input, infer Output>
+        ? InferSchemaShape<Input extends z.core.$ZodTransform ? Output : Input>
+        : never;
 
 function resolveObjectSchema(schema: ZodRecordSchema): ZodObject<any> {
-  const base = unwrapType(schema);
-  if (base instanceof z.ZodObject) {
-    return base;
-  }
-  const typeName = getTypeTag(base?._def);
-
-  if (!base || (typeName !== 'ZodObject' && typeName !== 'object')) {
+  const base = unwrapType(schema, 'object');
+  if (base._zod.def.type !== 'object') {
     throw new Error('Env.fromZod(): schema must ultimately resolve to a ZodObject');
   }
 

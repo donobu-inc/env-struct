@@ -66,14 +66,22 @@ validate an updated source.
   field's schema. Invalid JSON or values that do not match the schema fail
   validation.
 - **Strings:** Raw strings retain their whitespace unless the schema transforms
-  them, for example with `z.string().trim()`.
+  them, for example with `z.string().trim()`. JSON-looking strings such as `"[]"`
+  stay strings for literal, enum, and other string-only schemas. Fields declared
+  with `z.any()` or `z.unknown()` still decode JSON objects and arrays.
 - **Empty and missing values:** An empty string is distinct from a missing
   variable. Missing values are passed to Zod as `undefined`, allowing optional
   fields and defaults. An empty string remains a string for `z.string()` and
   fails validation for plain `z.number()` or `z.boolean()`, even when optional.
   Explicit coercion schemas or other Zod wrappers can change these outcomes.
 
+Coercion follows the field schema through wrappers such as `.prefault()` and
+`.nonoptional()`. A field-level `z.preprocess()` receives the raw value. A
+top-level `z.preprocess()` receives the object of declared fields after their
+initial conversions, before Zod validates them.
+
 The source is a record of raw strings or `undefined`, defaulting to `process.env`.
+Only own properties count as supplied values, including when using `pick()` or `omit()`.
 `env-struct` does not read `.env` files; load them separately before constructing
 your `Env`.
 
